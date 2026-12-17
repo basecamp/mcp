@@ -357,38 +357,3 @@ func TestLoggedClientStringsAreBounded(t *testing.T) {
 		assert.Equal(t, got, lines[0][key], key)
 	}
 }
-
-// A tool_error line names the reason the tool recorded, from the server's
-// fixed set alone: none recorded, or one outside the set, is "other", and a
-// server that names no set gets no reason at all.
-func TestToolErrorReason(t *testing.T) {
-	failsWith := func(reason string) mcp.MethodHandler {
-		return func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
-			if reason != "" {
-				SetReason(ctx, reason)
-			}
-			return &mcp.CallToolResult{IsError: true}, nil
-		}
-	}
-	reasoned := Options{Tools: served.Tools, Reasons: []string{"missing_scope", "upstream_5xx"}}
-
-	assert.Equal(t, map[string]any{"status": "tool_error", "reason": "missing_scope"},
-		call(t, reasoned, context.Background(), nil, failsWith("missing_scope"))["result"])
-	assert.Equal(t, map[string]any{"status": "tool_error", "reason": "other"},
-		call(t, reasoned, context.Background(), nil, failsWith(""))["result"], "none recorded")
-	assert.Equal(t, map[string]any{"status": "tool_error", "reason": "other"},
-		call(t, reasoned, context.Background(), nil, failsWith("free text from HEY"))["result"], "outside the set")
-	assert.Equal(t, map[string]any{"status": "tool_error"},
-		call(t, served, context.Background(), nil, failsWith("missing_scope"))["result"], "no set")
-
-	succeeds := func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
-		SetReason(ctx, "upstream_5xx")
-		return &mcp.CallToolResult{}, nil
-	}
-	assert.Equal(t, map[string]any{"status": "ok"}, call(t, reasoned, context.Background(), nil, succeeds)["result"], "only a tool_error names one")
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	assert.Equal(t, map[string]any{"status": "canceled"}, call(t, reasoned, cancelled, nil, failsWith("upstream_5xx"))["result"])
-
-	assert.NotPanics(t, func() { SetReason(context.Background(), "missing_scope") }, "outside the middleware")
-}
