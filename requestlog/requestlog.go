@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -50,6 +51,42 @@ type Options struct {
 	// the context, say. A tool cut short answers with an error result and no
 	// error, so without this the line would say tool_error. Optional.
 	CutShort func(context.Context) bool
+	// Reasons are the reasons a tool_error line may name, a short fixed set
+	// of server-chosen words (missing_scope, upstream_5xx), never text from
+	// a call, its arguments or an upstream. A tool records one with
+	// SetReason; a tool_error with none, or with one not in Reasons, logs
+	// ReasonOther. Without Reasons the line names no reason. Optional.
+	Reasons []string
+}
+
+// ReasonOther is a tool_error's reason when the tool recorded none in
+// Options.Reasons.
+const ReasonOther = "other"
+
+type reasonKey struct{}
+
+// reasonSlot holds the reason a tool records for its own request's line.
+type reasonSlot struct {
+	mu     sync.Mutex
+	reason string
+}
+
+// SetReason records why the tool call ctx belongs to failed, for its
+// tool_error line; the last call wins. It does nothing outside the
+// middleware, or when the call doesn't end as tool_error. reason should be
+// one of Options.Reasons; any other word logs as ReasonOther.
+func SetReason(ctx context.Context, reason string) {
+	if slot, ok := ctx.Value(reasonKey{}).(*reasonSlot); ok {
+		slot.mu.Lock()
+		slot.reason = reason
+		slot.mu.Unlock()
+	}
+}
+
+func (s *reasonSlot) get() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reason
 }
 
 // Install has server log one line per MCP message it receives. Call it last,
@@ -66,17 +103,42 @@ func Middleware(logger *slog.Logger, opts Options) mcp.Middleware {
 	for _, name := range opts.Tools {
 		tools[name] = true
 	}
+	var reasons map[string]bool
+	if len(opts.Reasons) > 0 {
+		reasons = make(map[string]bool, len(opts.Reasons))
+		for _, r := range opts.Reasons {
+			reasons[r] = true
+		}
+	}
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			start := time.Now()
-			res, err := next(ctx, method, req)
+			slot := &reasonSlot{}
+			res, err := next(context.WithValue(ctx, reasonKey{}, slot), method, req)
+			outcome := outcomeAttrs(ctx, res, err, opts.CutShort)
+			if reasons != nil && isToolError(outcome) {
+				reason := slot.get()
+				if !reasons[reason] {
+					reason = ReasonOther
+				}
+				outcome = append(outcome, slog.String("reason", reason))
+			}
 			logger.LogAttrs(ctx, slog.LevelInfo, Message,
 				append(requestAttrs(ctx, method, req, tools, opts.Grant),
 					slog.Int64("duration_ms", time.Since(start).Milliseconds()),
-					slog.Group("result", outcomeAttrs(ctx, res, err, opts.CutShort)...))...)
+					slog.Group("result", outcome...))...)
 			return res, err
 		}
 	}
+}
+
+// isToolError reports whether outcome is a tool's own error result.
+func isToolError(outcome []any) bool {
+	if len(outcome) != 1 {
+		return false
+	}
+	a, ok := outcome[0].(slog.Attr)
+	return ok && a.Key == "status" && a.Value.String() == "tool_error"
 }
 
 // clientDescriber is what any server request says about its client: from
