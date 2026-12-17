@@ -106,6 +106,8 @@ type Error struct {
 	// Message is the refusal in the caller's words. For Missing it is empty
 	// and Error renders the parameter.
 	Message string
+	// cause is a sentinel a product may test with errors.Is (ErrOffHost).
+	cause error
 }
 
 func (e *Error) Error() string {
@@ -115,8 +117,16 @@ func (e *Error) Error() string {
 	return e.Message
 }
 
+// Unwrap is the refusal's cause, ErrOffHost or nil.
+func (e *Error) Unwrap() error { return e.cause }
+
 func invalid(format string, args ...any) *Error {
 	return &Error{Kind: Invalid, Message: fmt.Sprintf(format, args...)}
+}
+
+// offHost is an Invalid refusal of a download_url off the fetcher's hosts.
+func offHost(message string) *Error {
+	return &Error{Kind: Invalid, Message: message, cause: ErrOffHost}
 }
 
 func missing(param string) *Error { return &Error{Kind: Missing, Param: param} }

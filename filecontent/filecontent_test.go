@@ -139,6 +139,8 @@ func TestRead_ChatGPTFileRefusals(t *testing.T) {
 		wantText  string
 		wantKind  filecontent.Kind
 		wantFetch int64
+		// wantOffHost is a refusal caused by filecontent.ErrOffHost.
+		wantOffHost bool
 	}{
 		{
 			name: "a host other than OpenAI's",
@@ -147,8 +149,9 @@ func TestRead_ChatGPTFileRefusals(t *testing.T) {
 				other := newFakeFileHost(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(pngBytes) })
 				return other.srv.URL + secretPath, pinTo(t, pinned.srv), other
 			},
-			wantText: "must be on OpenAI's file host",
-			wantKind: filecontent.Invalid,
+			wantText:    "must be on OpenAI's file host",
+			wantKind:    filecontent.Invalid,
+			wantOffHost: true,
 		},
 		{
 			name: "plain http to the pinned host",
@@ -156,8 +159,9 @@ func TestRead_ChatGPTFileRefusals(t *testing.T) {
 				pinned := newFakeFileHost(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(pngBytes) })
 				return "http://" + strings.TrimPrefix(pinned.srv.URL, "https://") + secretPath, pinTo(t, pinned.srv), pinned
 			},
-			wantText: "must be on OpenAI's file host",
-			wantKind: filecontent.Invalid,
+			wantText:    "must be on OpenAI's file host",
+			wantKind:    filecontent.Invalid,
+			wantOffHost: true,
 		},
 		{
 			name: "a redirect off the host",
@@ -168,9 +172,24 @@ func TestRead_ChatGPTFileRefusals(t *testing.T) {
 				})
 				return pinned.srv.URL + secretPath, pinTo(t, pinned.srv), other
 			},
-			wantText:  "redirected away from OpenAI's file host",
-			wantKind:  filecontent.Invalid,
-			wantFetch: 1,
+			wantText:    "redirected away from OpenAI's file host",
+			wantKind:    filecontent.Invalid,
+			wantFetch:   1,
+			wantOffHost: true,
+		},
+		{
+			// ChatGPT has sent oaisdmntpr<region> Azure blob hosts too; a
+			// redirect to one is refused before it is dialed.
+			name: "a redirect to an Azure blob host",
+			setup: func(t *testing.T) (string, *filecontent.Fetcher, *fakeFileHost) {
+				pinned := newFakeFileHost(t, func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, "https://oaisdmntprcentralus.blob.core.windows.net"+secretPath, http.StatusFound)
+				})
+				return pinned.srv.URL + secretPath, pinTo(t, pinned.srv), nil
+			},
+			wantText:    "redirected away from OpenAI's file host",
+			wantKind:    filecontent.Invalid,
+			wantOffHost: true,
 		},
 		{
 			name: "an oversize file, streamed with no Content-Length",
@@ -246,6 +265,7 @@ func TestRead_ChatGPTFileRefusals(t *testing.T) {
 			fe := refusal(t, err)
 			assert.Contains(t, fe.Error(), tc.wantText)
 			assert.Equal(t, tc.wantKind, fe.Kind)
+			assert.Equal(t, tc.wantOffHost, errors.Is(err, filecontent.ErrOffHost), "caused by ErrOffHost")
 			if untouched != nil {
 				assert.Zero(t, untouched.hits.Load(), "the host off the pin is never reached")
 			}
@@ -438,6 +458,25 @@ func TestOpenAIFetcher_Pin(t *testing.T) {
 		"file:///etc/passwd":                                  false,
 		"https://files.oaiusercontent.com%2eevil.example/x":   false,
 		"https://xn--files-oaiusercontent-com.example/file-1": false,
+		// OpenAI's regional hosts, as ChatGPT sends them.
+		"https://sdmntprcentralus.oaiusercontent.com/files/x?sig=y":  true,
+		"https://sdmntprwestus3x01.oaiusercontent.com/files/x":       true,
+		"https://SDMNTPRDenmarkEast.oaiusercontent.com/files/x":      true,
+		"https://sdmntprnznorth.oaiusercontent.com:443/files/x":      true,
+		"http://sdmntprcentralus.oaiusercontent.com/files/x":         false,
+		"https://sdmntprcentralus.oaiusercontent.com:8443/files/x":   false,
+		"https://sdmntprcentralus.oaiusercontent.com./files/x":       false,
+		"https://sdmntpr.oaiusercontent.com/files/x":                 false,
+		"https://sdmntpr.evil.com/files/x":                           false,
+		"https://xsdmntprfoo.oaiusercontent.com/files/x":             false,
+		"https://sdmntprfoo.oaiusercontent.com.evil.com/files/x":     false,
+		"https://sdmntpr-foo.oaiusercontent.com/files/x":             false,
+		"https://sdmntpr.foo.oaiusercontent.com/files/x":             false,
+		"https://a.sdmntprfoo.oaiusercontent.com/files/x":            false,
+		"https://user@sdmntprfoo.oaiusercontent.com/files/x":         false,
+		"https://sdmntprfoo.oaiusercontent.com@evil.example/files/x": false,
+		// Azure blob hosts: anyone can name a storage account this way.
+		"https://oaisdmntprcentralus.blob.core.windows.net/files/x": false,
 	} {
 		u, err := url.Parse(rawURL)
 		assert.Equal(t, want, err == nil && filecontent.OpenAIFetcher().Allows(u), rawURL)
