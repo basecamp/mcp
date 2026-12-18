@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -18,8 +19,9 @@ import (
 )
 
 // OpenAIFileHosts are the hosts the production fetcher reads a file
-// object's download_url from: the URL ChatGPT puts in it must name one of
-// them exactly, over https on the default port, and so must every redirect.
+// object's download_url from by exact name. The URL ChatGPT puts in it must
+// name one of them, or a regional host (openAIRegionalFileHost), over https
+// on the default port, and so must every redirect.
 //
 // OpenAI documents no host for a fileParams download_url
 // (developers.openai.com/plugins/reference, "Define file inputs", read
@@ -27,12 +29,25 @@ import (
 // download link in OpenAI's GPT Actions file docs
 // (developers.openai.com/api/docs/actions/sending-files), a sibling
 // feature, and of the sample fileParams payloads in
-// github.com/openai/openai-apps-sdk-examples/issues/185. It is not yet
-// confirmed by a real ChatGPT call: a refused host is logged by name
-// (never the URL), so the first refusal in production says what to put
-// here. Never a suffix match: oaiusercontent.com also serves third-party
-// app widgets (web-sandbox.oaiusercontent.com).
+// github.com/openai/openai-apps-sdk-examples/issues/185. A refused host is
+// logged by name (never the URL), so production says what else belongs
+// here. Never a suffix
+// match: oaiusercontent.com also serves third-party app widgets
+// (web-sandbox.oaiusercontent.com).
 func OpenAIFileHosts() []string { return []string{"files.oaiusercontent.com"} }
+
+// openAIRegionalFileHost is the shape of the regional hosts real ChatGPT
+// calls put in download_url, seen in production refusals (2026-12):
+// sdmntpr<region>.oaiusercontent.com, the region letters and digits alone
+// (sdmntprcentralus, sdmntprwestus3x01). It matches the whole host, so it
+// is no suffix match either: a look-alike prefix, a longer name, a dot or
+// a hyphen inside the region, or a trailing dot is refused.
+//
+// ChatGPT also sent oaisdmntpr<region>.blob.core.windows.net, which is
+// deliberately not admitted: an Azure storage account's name is the first
+// label of its blob host, and anyone can register one that begins with
+// oaisdmntpr, so the name proves nothing about who serves the file.
+var openAIRegionalFileHost = regexp.MustCompile(`^sdmntpr[a-z0-9]+\.oaiusercontent\.com$`)
 
 // FetchTimeout bounds one fetch of a download_url, from the first dial to
 // the last byte read.
@@ -42,9 +57,12 @@ const FetchTimeout = 60 * time.Second
 type Fetcher struct {
 	// hosts are the allowed authorities, compared exactly after
 	// lower-casing and dropping an explicit :443.
-	hosts  []string
-	policy surfguard.Policy
-	client *http.Client
+	hosts []string
+	// patterns admit a host by its whole name, compared after the same
+	// lower-casing and :443 dropping (OpenAIFetcher's regional hosts).
+	patterns []*regexp.Regexp
+	policy   surfguard.Policy
+	client   *http.Client
 }
 
 // NewFetcher builds a fetcher: policy judges every address dialed
@@ -56,7 +74,11 @@ type Fetcher struct {
 // Production uses OpenAIFetcher; a test pins its own TLS server's host
 // under policy.AllowLoopback().AllowAllPorts().
 func NewFetcher(hosts []string, policy surfguard.Policy, roots *x509.CertPool) *Fetcher {
-	f := &Fetcher{hosts: slices.Clone(hosts), policy: policy}
+	return newFetcher(hosts, nil, policy, roots)
+}
+
+func newFetcher(hosts []string, patterns []*regexp.Regexp, policy surfguard.Policy, roots *x509.CertPool) *Fetcher {
+	f := &Fetcher{hosts: slices.Clone(hosts), patterns: slices.Clone(patterns), policy: policy}
 	transport := policy.Transport()
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	if roots != nil {
@@ -66,7 +88,7 @@ func NewFetcher(hosts []string, policy surfguard.Policy, roots *x509.CertPool) *
 		Transport: pinnedRoundTripper{pin: f, next: transport},
 		CheckRedirect: policy.MaxRedirects(3).CheckRedirect(func(req *http.Request, _ []*http.Request) error {
 			if !f.Allows(req.URL) {
-				return errOffHost
+				return ErrOffHost
 			}
 			return nil
 		}),
@@ -76,11 +98,11 @@ func NewFetcher(hosts []string, policy surfguard.Policy, roots *x509.CertPool) *
 }
 
 var openAIFetcher = sync.OnceValue(func() *Fetcher {
-	return NewFetcher(OpenAIFileHosts(), ProductionPolicy(), nil)
+	return newFetcher(OpenAIFileHosts(), []*regexp.Regexp{openAIRegionalFileHost}, ProductionPolicy(), nil)
 })
 
-// OpenAIFetcher is the production fetcher: OpenAIFileHosts under
-// ProductionPolicy, with the system's CAs.
+// OpenAIFetcher is the production fetcher: OpenAIFileHosts and OpenAI's
+// regional file hosts under ProductionPolicy, with the system's CAs.
 func OpenAIFetcher() *Fetcher { return openAIFetcher() }
 
 // ProductionPolicy is the production fetcher's address policy: surfguard's,
@@ -88,7 +110,9 @@ func OpenAIFetcher() *Fetcher { return openAIFetcher() }
 // alone passes the pin).
 func ProductionPolicy() surfguard.Policy { return surfguard.Policy{}.IANASpecialUse() }
 
-// Hosts are the fetcher's pinned hosts.
+// Hosts are the fetcher's hosts pinned by exact name. The production
+// fetcher also admits OpenAI's regional hosts by pattern; ask Allows
+// whether a URL passes.
 func (f *Fetcher) Hosts() []string { return slices.Clone(f.hosts) }
 
 // Client is the pinned client, for a test that shows the policy refusing
@@ -100,10 +124,15 @@ func (f *Fetcher) Allows(u *url.URL) bool {
 	if u == nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" {
 		return false
 	}
-	return slices.Contains(f.hosts, strings.TrimSuffix(strings.ToLower(u.Host), ":443"))
+	host := strings.TrimSuffix(strings.ToLower(u.Host), ":443")
+	return slices.Contains(f.hosts, host) ||
+		slices.ContainsFunc(f.patterns, func(p *regexp.Regexp) bool { return p.MatchString(host) })
 }
 
-var errOffHost = errors.New("download_url is not on OpenAI's file host")
+// ErrOffHost is the cause of a refusal of a download_url, or a redirect,
+// off the fetcher's hosts: errors.Is(err, ErrOffHost) on the *Error Read
+// returns tells it from other Invalid refusals without reading its text.
+var ErrOffHost = errors.New("download_url is not on OpenAI's file host")
 
 // budgetSpent refuses a file call while other calls hold the budget. "Rate
 // limited" opens it so a protocol layer can read it as the caller's to retry.
@@ -118,7 +147,7 @@ type pinnedRoundTripper struct {
 
 func (r pinnedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || !r.pin.Allows(req.URL) {
-		return nil, errOffHost
+		return nil, ErrOffHost
 	}
 	return r.next.RoundTrip(req)
 }
@@ -158,7 +187,7 @@ func (f *Fetcher) fetch(ctx context.Context, raw any, opts Options) (data []byte
 			host = u.Host
 		}
 		logger.Warn("file download_url refused: not OpenAI's file host", "host", host)
-		return nil, release, invalid("file.download_url must be on OpenAI's file host; attach the file in ChatGPT and call again")
+		return nil, release, offHost("file.download_url must be on OpenAI's file host; attach the file in ChatGPT and call again")
 	}
 	budget := opts.Budget
 	if budget == nil {
@@ -178,9 +207,9 @@ func (f *Fetcher) fetch(ctx context.Context, raw any, opts Options) (data []byte
 		// or logged as is.
 		var violation *surfguard.Violation
 		switch {
-		case errors.Is(doErr, errOffHost):
+		case errors.Is(doErr, ErrOffHost):
 			logger.Warn("file download_url redirected off OpenAI's file host")
-			return nil, release, invalid("file.download_url redirected away from OpenAI's file host, so nothing was uploaded")
+			return nil, release, offHost("file.download_url redirected away from OpenAI's file host, so nothing was uploaded")
 		case errors.As(doErr, &violation):
 			logger.Warn("file download_url refused by the address policy", "reason", violation.Reason.String())
 			return nil, release, invalid("file.download_url can't be fetched from this server, so nothing was uploaded")
